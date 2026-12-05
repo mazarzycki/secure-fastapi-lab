@@ -11,7 +11,7 @@ ALGORITHM = "EdDSA"   # Ed25519 signatures: small, fast, no parameter choices to
 @dataclass
 class SigningKey:
     kid: str                          # "key ID": a label that travels in the token header
-    private_key: Ed25519PrivateKey
+    private_key: Ed25519PrivateKey     # a type annotation, not a secret  # gitleaks:allow
 
     @classmethod
     def generate(cls, kid: str) -> "SigningKey":
