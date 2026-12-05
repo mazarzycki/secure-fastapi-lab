@@ -1,3 +1,5 @@
 # False positives, one fingerprint per line (commit:file:rule:line). Explain each one.
-# app/advanced/keys.py: `private_key: Ed25519PrivateKey` is a type annotation, not a key.
+# The signing-key field's type annotation in app/advanced/keys.py, line 14 (not a key),
+# and the first version of this comment, which quoted that annotation.
 7d738acc78baf69ddb07a3379f220112ea23a01a:app/advanced/keys.py:generic-api-key:14
+c2f60c26986c48b32947f513d640598a1fcf1dcf:.gitleaksignore:generic-api-key:2
