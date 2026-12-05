@@ -4,6 +4,8 @@
 
 A FastAPI + PostgreSQL + Redis service behind Nginx, containerized and hardened, with a CI security pipeline. Every connection in the stack is predicted, tested, captured and explained. Vulnerabilities and misconfigurations are introduced deliberately, exploited, detected and fixed, documenting what scanners catch and what they miss.
 
+The workload is a small marketplace API, and the same code is the companion lab for the manual *Backend Security with FastAPI* ([the security track](#the-security-track)).
+
 The full plan is in [docs/homelab_networking_plan.md](docs/homelab_networking_plan.md), and the hardware I use is described in [docs/lab-host-setup.md](docs/lab-host-setup.md#1-hardware).
 
 
@@ -110,6 +112,23 @@ Each chapter has a write-up in `docs/` that you can follow step by step.
 
 Every write-up follows the same shape: **goal → setup → predictions → what happened → packet evidence → explanation → break it → takeaways**.
 
+## The security track
+
+The networking chapters ask how the API's requests travel. The security track asks who may send them and what they may do. Both work on the same code: a marketplace with users, products, orders and a payment webhook.
+
+| Area | What the code shows | Proven by |
+|---|---|---|
+| Authentication | Argon2id, short-lived JWTs, rotating refresh tokens with reuse detection, logout that outlives the clock-skew leeway; or tokens from Keycloak / Entra ID with `AUTH_MODE=oidc` | `test_auth.py`, `test_leaks_and_revocation.py`, `test_adv_tokens.py` |
+| Authorization | Every lookup scoped to its owner (BOLA), and a route audit that fails when someone adds an unprotected endpoint | `test_authz.py`, `test_route_audit.py` |
+| Injection and XSS | Bound parameters, sort allow-lists, HTML sanitizing, security headers | `test_injection.py`, `test_xss_headers_ratelimit.py` |
+| Rate limiting | Sliding and fixed windows in Redis, login throttling, fail-open or fail-closed per endpoint | `test_rate_limit.py`, `test_lab.py` |
+| Money paths | Idempotent checkout and exactly-once webhooks: the deduplication record commits in the same PostgreSQL transaction as the change | `test_payment_retries.py` |
+| Hygiene | No secrets in 422 responses or logs, `*_FILE` secrets, migrations that match the models | `test_leaks_and_revocation.py`, `test_config.py`, `test_migrations.py` |
+
+There are 111 tests. `make test` runs all of them against the stack's PostgreSQL 17 and Redis, from a container inside the internal networks. `make test-fast` needs only Python: it runs 105 on SQLite and fakeredis and skips the six that need PostgreSQL.
+
+The plan's lab endpoints sit next to the marketplace routes in `app/routers/lab.py`: `/health`, `/db-check`, `/cache-check`, `/limited` and `/protected` (log in with `POST /auth/login`). `/debug/request` and `/slow` exist only when `ENABLE_DEBUG_ROUTES=true`, which `compose.yml` sets.
+
 ## Quick start
 
 > [!WARNING]
@@ -124,6 +143,7 @@ Every write-up follows the same shape: **goal → setup → predictions → what
 | Docker Compose v2 | `docker compose`, not `docker-compose` |
 | `sudo` | For `tcpdump`, `nsenter` and network namespaces |
 | Host tools | `iproute2`, `tcpdump`, `dnsutils`, `netcat-openbsd`, `openssl`, `curl`; Wireshark optional |
+| [uv](https://docs.astral.sh/uv/) 0.11+ | Only for `make setup`, `make test-fast` and running the API without Docker |
 
 ### Run it
 
@@ -133,8 +153,18 @@ git clone https://github.com/mazarzycki/secure-fastapi-lab.git && cd secure-fast
 ./scripts/make-secrets.sh          # generates local secrets (never committed)
 ./scripts/make-lab-certs.sh        # local CA + server cert (needed from chapter 04)
 docker compose up -d --build
+docker compose run --rm api alembic upgrade head   # creates the tables; rerun after new migrations
 
 curl -s http://127.0.0.1:8080/health
+```
+
+The same through `make`:
+
+```bash
+make setup        # uv sync, secrets, stack, migrations
+make test         # all 111 tests inside Compose, against PostgreSQL 17 and Redis
+make test-fast    # 105 tests with nothing but Python; the 6 PostgreSQL-only tests skip
+make lint         # ruff security rules, Bandit, pip-audit
 ```
 
 On a headless lab host, run the stack there and reach it from your laptop through an SSH tunnel. The ports stay on the host's loopback:
@@ -191,8 +221,14 @@ If you want to learn from this lab rather than just read it:
 ```text
 secure-fastapi-lab/
 ├── app/                  FastAPI application
-├── tests/                pytest suite (DB-free in CI)
+│   ├── main.py           app factory, middleware, error handlers
+│   ├── config.py         settings, with *_FILE secrets
+│   ├── routers/          marketplace (auth, products, orders, webhooks) + lab.py
+│   ├── security/         passwords, tokens, OIDC, rate limiting, headers, SSRF guard
+│   └── advanced/         the manual's advanced parts
+├── tests/                pytest suite (DB-free mode in CI, plus a PostgreSQL job)
 ├── migrations/           Alembic
+├── sql/rls.sql           row-level security example (manual, Part 16)
 ├── nginx/
 │   ├── default.conf      proxy, forwarded headers, timeouts, TLS
 │   └── certs/            server cert + key only (generated, not committed)
@@ -200,16 +236,21 @@ secure-fastapi-lab/
 ├── scripts/
 │   ├── make-secrets.sh
 │   ├── make-lab-certs.sh
+│   ├── init_test_db.py   test databases and roles
+│   ├── compose-test.sh   what `make test` runs inside the tests container
 │   ├── matrix.sh         segmentation matrix: by name, by IP, by layer
 │   └── netns-*.sh        hand-built veth, bridge and router labs
 ├── docs/                 plan, reading plan, and one write-up per chapter
 │   ├── homelab_networking_plan.md
 │   ├── networking_reading_plan.xlsx
-│   └── lab-host-setup.md how the lab host (HP t740, Ubuntu Server 26.04) was built
+│   ├── lab-host-setup.md how the lab host (HP t740, Ubuntu Server 26.04) was built
+│   └── diagrams/         the security manual's diagrams
 ├── captures/             sanitized capture notes (raw pcaps are not committed)
 ├── .github/workflows/    CI and the report-only workflow for vuln/* branches
 ├── compose.yml
-└── Dockerfile
+├── Dockerfile            build, test and runtime stages
+├── Makefile
+└── pyproject.toml        exact pins in uv.lock and requirements.lock
 ```
 
 </details>
