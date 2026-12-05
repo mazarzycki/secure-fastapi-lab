@@ -1,1 +1,14 @@
 # Files excluded from the Docker build context.
+.git
+.github
+.venv
+.env
+*.db
+**/__pycache__
+.pytest_cache
+.ruff_cache
+secrets
+pki
+nginx/certs
+captures
+docs
