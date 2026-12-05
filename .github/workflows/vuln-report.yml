@@ -1,1 +1,76 @@
-# Vulnerability report workflow.
+# Vulnerability report workflow: vuln/* branches carry deliberate vulnerabilities.
+# Everything here is report-only, so the record shows what each tool did and didn't
+# catch. These branches never deploy anywhere (plan, section 21).
+name: vuln-report
+
+on:
+  push:
+    branches: ["vuln/**"]
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.11.32"
+  PYTHON_VERSION: "3.13"
+  HADOLINT_VERSION: "2.15.1"
+  TRIVY_VERSION: "0.77.0"
+  SEMGREP_VERSION: "1.188.0"
+  GITLEAKS_VERSION: "8.30.1"
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951   # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen
+
+      - name: Tests (the regression test for this branch's bug is expected to fail)
+        continue-on-error: true
+        run: uv run pytest -q -rf
+
+      - name: Bandit and ruff security rules
+        continue-on-error: true
+        run: |
+          uv run bandit -r app || true
+          uv run ruff check --select S app || true
+
+      - name: Semgrep
+        continue-on-error: true
+        run: uvx "semgrep==${SEMGREP_VERSION}" scan --config p/python --metrics off app
+
+      - name: Gitleaks
+        continue-on-error: true
+        run: |
+          base=https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}
+          curl -fsSLO "$base/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          sha256sum --check --ignore-missing "gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          tar xzf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
+          ./gitleaks git --redact --verbose .
+
+      - name: Hadolint
+        continue-on-error: true
+        run: |
+          curl -fsSLo hadolint "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64"
+          chmod +x hadolint
+          ./hadolint Dockerfile
+
+      - name: Trivy on the image CI builds
+        continue-on-error: true
+        run: |
+          docker build --target runtime -t sfl-api:vuln .
+          base=https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}
+          curl -fsSLO "$base/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLO "$base/trivy_${TRIVY_VERSION}_checksums.txt"
+          sha256sum --check --ignore-missing "trivy_${TRIVY_VERSION}_checksums.txt"
+          tar xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy
+          ./trivy image --exit-code 0 --severity HIGH,CRITICAL sfl-api:vuln
