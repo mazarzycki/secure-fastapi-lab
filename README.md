@@ -96,6 +96,7 @@ flowchart LR
 | TLS terminates at Nginx with a local lab CA | The CA private key is never mounted into any container |
 | The Docker host is part of the trusted computing base | `internal: true` isolates containers from the Internet, not from the host |
 | Migrations run in a one-off `migrate` container before the API starts | Schema changes never run inside the app's startup, and the API never starts on an old schema |
+| The API connects to PostgreSQL as `api`, a role without DDL rights | A SQL injection can't drop tables. The owner role is for migrations, and for the test runner, which creates its own databases |
 
 ## The learning path
 
@@ -230,7 +231,9 @@ secure-fastapi-lab/
 │   └── advanced/         the manual's advanced parts
 ├── tests/                pytest suite (DB-free mode in CI, plus a PostgreSQL job)
 ├── migrations/           Alembic
-├── sql/rls.sql           row-level security example (manual, Part 16)
+├── sql/
+│   ├── init/             the API's least-privilege database role (fresh volumes)
+│   └── rls.sql           row-level security example (manual, Part 16)
 ├── nginx/
 │   ├── default.conf      proxy, forwarded headers, timeouts, TLS
 │   └── certs/            server cert + key only (generated, not committed)

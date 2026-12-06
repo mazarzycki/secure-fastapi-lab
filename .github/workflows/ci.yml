@@ -79,6 +79,13 @@ jobs:
       - run: docker compose up -d --build --wait
       - name: The one-off migration container finished successfully
         run: test "$(docker inspect -f '{{.State.ExitCode}}' migrate)" = 0
+      - name: The API's database role can't change the schema
+        run: |
+          set -eu
+          test "$(docker compose exec -T db psql -U app -d app -tAc "SELECT rolsuper FROM pg_roles WHERE rolname = 'api'")" = f
+          if docker compose exec -T db sh -c 'PGPASSWORD="$(cat /run/secrets/api_db_password)" psql -h 127.0.0.1 -U api -d app -c "CREATE TABLE sneaky (i int)"'; then
+            echo "api could create a table"; exit 1
+          fi
       - name: Requests through Nginx
         run: |
           set -eu

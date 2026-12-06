@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 mkdir -p secrets
 chmod 700 secrets
 
-for name in postgres_password jwt_secret webhook_secret redis_password; do
+for name in postgres_password api_db_password jwt_secret webhook_secret redis_password; do
   if [ ! -s "secrets/$name" ]; then
     printf '%s' "$(openssl rand -hex 32)" > "secrets/$name"
   fi

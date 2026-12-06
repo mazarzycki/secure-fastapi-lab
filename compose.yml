@@ -3,12 +3,11 @@
 # (scripts/make-secrets.sh) and are mounted as files under /run/secrets.
 name: sfl
 
-# Database connection settings, shared by the API and the one-off migration container
+# Where the database is, shared by the API and the one-off migration container.
+# Each sets its own role: the API connects as `api`, migrations as the owner `app`.
 x-db-env: &db-env
   DATABASE_HOST: db
   DATABASE_NAME: app
-  DATABASE_USER: app
-  DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
 
 services:
   nginx:
@@ -34,6 +33,8 @@ services:
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       <<: *db-env
+      DATABASE_USER: api                  # no superuser, no DDL, 5 s statement timeout
+      DATABASE_PASSWORD_FILE: /run/secrets/api_db_password
       ENV: dev
       REDIS_HOST: redis
       REDIS_PASSWORD_FILE: /run/secrets/redis_password
@@ -45,7 +46,7 @@ services:
       RATE_WINDOW_SECONDS: "60"
       SLOW_MAX_SECONDS: "30"
       ENABLE_DEBUG_ROUTES: "true"
-    secrets: [postgres_password, redis_password, jwt_secret, webhook_secret]
+    secrets: [api_db_password, redis_password, jwt_secret, webhook_secret]
     networks: [app_net, db_net, cache_net]
     # Nothing in the container can be changed, and no privilege can be gained (manual, Part 8)
     read_only: true
@@ -73,7 +74,10 @@ services:
       target: runtime
     container_name: migrate
     command: ["alembic", "upgrade", "head"]
-    environment: *db-env
+    environment:
+      <<: *db-env
+      DATABASE_USER: app                  # the owner: migrations change the schema
+      DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
     secrets: [postgres_password]
     networks: [db_net]
     read_only: true
@@ -91,9 +95,11 @@ services:
       POSTGRES_USER: app
       POSTGRES_DB: app
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
-    secrets: [postgres_password]
+    secrets: [postgres_password, api_db_password]
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Runs once, on a fresh volume: creates the API's least-privilege role
+      - ./sql/init:/docker-entrypoint-initdb.d:ro
     networks: [db_net]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U app -d app"]
@@ -138,6 +144,8 @@ volumes:
 secrets:
   postgres_password:
     file: ./secrets/postgres_password
+  api_db_password:
+    file: ./secrets/api_db_password
   jwt_secret:
     file: ./secrets/jwt_secret
   webhook_secret:

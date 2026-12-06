@@ -320,7 +320,9 @@ secure-fastapi-lab/
 |   `-- advanced/            # the security manual's advanced parts
 |-- tests/                   # pytest: DB-free by default, PostgreSQL when TEST_DATABASE_URL is set
 |-- migrations/              # Alembic
-|-- sql/rls.sql              # row-level security example (security track)
+|-- sql/
+|   |-- init/01-api-role.sh  # the API's least-privilege role, created on a fresh volume
+|   `-- rls.sql              # row-level security example (security track)
 |-- nginx/
 |   |-- default.conf
 |   `-- certs/.gitkeep       # server.crt + server.key only; generated, never committed
@@ -370,12 +372,11 @@ This is the complete v1.0 stack, exactly as committed in `compose.yml`. All four
 ```yaml
 name: sfl
 
-# Database connection settings, shared by the API and the one-off migration container
+# Where the database is, shared by the API and the one-off migration container.
+# Each sets its own role: the API connects as `api`, migrations as the owner `app`.
 x-db-env: &db-env
   DATABASE_HOST: db
   DATABASE_NAME: app
-  DATABASE_USER: app
-  DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
 
 services:
   nginx:
@@ -401,6 +402,8 @@ services:
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       <<: *db-env
+      DATABASE_USER: api                  # no superuser, no DDL, 5 s statement timeout
+      DATABASE_PASSWORD_FILE: /run/secrets/api_db_password
       ENV: dev
       REDIS_HOST: redis
       REDIS_PASSWORD_FILE: /run/secrets/redis_password
@@ -412,7 +415,7 @@ services:
       RATE_WINDOW_SECONDS: "60"
       SLOW_MAX_SECONDS: "30"
       ENABLE_DEBUG_ROUTES: "true"
-    secrets: [postgres_password, redis_password, jwt_secret, webhook_secret]
+    secrets: [api_db_password, redis_password, jwt_secret, webhook_secret]
     networks: [app_net, db_net, cache_net]
     # Nothing in the container can be changed, and no privilege can be gained (manual, Part 8)
     read_only: true
@@ -440,7 +443,10 @@ services:
       target: runtime
     container_name: migrate
     command: ["alembic", "upgrade", "head"]
-    environment: *db-env
+    environment:
+      <<: *db-env
+      DATABASE_USER: app                  # the owner: migrations change the schema
+      DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
     secrets: [postgres_password]
     networks: [db_net]
     read_only: true
@@ -458,9 +464,11 @@ services:
       POSTGRES_USER: app
       POSTGRES_DB: app
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
-    secrets: [postgres_password]
+    secrets: [postgres_password, api_db_password]
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Runs once, on a fresh volume: creates the API's least-privilege role
+      - ./sql/init:/docker-entrypoint-initdb.d:ro
     networks: [db_net]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U app -d app"]
@@ -505,6 +513,8 @@ volumes:
 secrets:
   postgres_password:
     file: ./secrets/postgres_password
+  api_db_password:
+    file: ./secrets/api_db_password
   jwt_secret:
     file: ./secrets/jwt_secret
   webhook_secret:
@@ -568,7 +578,8 @@ networks:
 - **The API is read-only, drops all capabilities and sets `no-new-privileges`.** It writes nothing at runtime; `/tmp` is a tmpfs for libraries that expect one.
 - `migrate` **is a one-off container.** It applies the Alembic migrations and exits. The API waits for `service_completed_successfully`, so it never starts on an old schema, and migrations never run inside the app's own startup (section 10). It sits on `db_net` only and gets only the database password.
 - `tests` **has the `test` profile.** `docker compose up` ignores it. `make test` runs it on `db_net` and `cache_net`, so the suite reaches PostgreSQL and Redis without publishing either; it creates its own databases and uses Redis database 15.
-- `x-db-env` **is a YAML anchor.** The API and `migrate` share one copy of the database settings.
+- `x-db-env` **is a YAML anchor.** The API and `migrate` share where the database is; each sets its own role.
+- **The API connects as `api`, not as the owner `app`.** `sql/init/01-api-role.sh` runs once, on a fresh volume, and creates `api` without superuser or DDL rights and with a 5-second `statement_timeout`; default privileges give it access to every table the migrations create. A SQL injection through the API can then read and change rows, but can't drop tables, create functions or read other databases. Because init scripts run only on a fresh volume, `docker compose down -v` is needed once if a volume predates the script.
 
 
 
@@ -1905,7 +1916,7 @@ cd "$(dirname "$0")/.."
 mkdir -p secrets
 chmod 700 secrets
 
-for name in postgres_password jwt_secret webhook_secret redis_password; do
+for name in postgres_password api_db_password jwt_secret webhook_secret redis_password; do
   if [ ! -s "secrets/$name" ]; then
     printf '%s' "$(openssl rand -hex 32)" > "secrets/$name"
   fi
@@ -1929,7 +1940,7 @@ Why these permissions:
 
 Why the script never overwrites: `POSTGRES_PASSWORD_FILE` is only used when the data volume is first initialized. A regenerated password would no longer match the database.
 
-`redis_conf` holds the same password as `redis_password`, as a `requirepass` line: Redis reads its config file, and the API and healthcheck read the bare password.
+`redis_conf` holds the same password as `redis_password`, as a `requirepass` line: Redis reads its config file, and the API and healthcheck read the bare password. `api_db_password` belongs to the API's own database role (section 8). The API never gets `postgres_password`: only `db`, `migrate` and the `tests` container, which creates its own databases, do.
 
 `.gitignore` from the first commit:
 
@@ -2316,12 +2327,12 @@ What changed, and the failure each change prevents:
 The workload became the marketplace API from the security manual, so the networking and security tracks share one codebase.
 
 1. **Repository layout updated** (section 7): the marketplace lives in `app/routers/`, `app/security/` and `app/advanced/`; the section-10 endpoints are in `app/routers/lab.py`; `app/auth.py` and `app/cache.py` became `app/security/` and `app/redis_client.py`.
-2. **Compose file replaced by the committed one** (section 8), with five additions explained there: Redis password from a config file, read-only API, one-off `migrate` container, `tests` profile, shared `x-db-env` anchor.
+2. **Compose file replaced by the committed one** (section 8), with six additions explained there: Redis password from a config file, read-only API, one-off `migrate` container, `tests` profile, shared `x-db-env` anchor, and a least-privilege database role for the API.
 3. **Login is `POST /auth/login`** with a JSON body (sections 10, 14).
 4. **`/debug/request` and `/slow` are registered only with `ENABLE_DEBUG_ROUTES=true`** (section 10). Compose sets it, so the drills are unchanged; a stray deployment doesn't expose an endpoint that holds connections open.
 5. **No Redis client retries** (section 10): they turned a dead Redis into a 4-second wait.
 6. **Migrations run in the `migrate` container at `docker compose up`** (sections 8, 10), so the three-command clean clone (section 7) still works.
 7. **RESP capture shows `AUTH`** (16.5), and its question changes from "no password" to "a password in clear text".
 8. **`redis-cli` commands authenticate, and resets delete only `rl:*` keys** (17.2, 17.3). `FLUSHDB` would also delete refresh tokens and the token deny-list.
-9. **More secrets** (section 22): `webhook_secret`, `redis_password` and `redis_conf`.
+9. **More secrets** (section 22): `api_db_password`, `webhook_secret`, `redis_password` and `redis_conf`.
 10. **CI runs three test jobs** (section 21): DB-free, PostgreSQL and Redis service containers, and the full stack from a clean clone.
