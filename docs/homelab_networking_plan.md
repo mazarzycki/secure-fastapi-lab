@@ -275,11 +275,15 @@ No `/etc/hosts` edits are needed; `curl --resolve` maps the name for each reques
 Network membership:
 
 ```text
-nginx  -> edge_net + app_net
-api    -> app_net + db_net + cache_net
-db     -> db_net only
-redis  -> cache_net only
+nginx   -> edge_net + app_net
+api     -> app_net + db_net + cache_net
+db      -> db_net only
+redis   -> cache_net only
+migrate -> db_net only; runs once at `docker compose up`, then exits
+tests   -> db_net + cache_net; only with `--profile test` (`make test`)
 ```
+
+`migrate` and `tests` are not running while you take the matrix, so section 15.5 covers the four long-running services.
 
 Only Nginx has published host ports.
 
@@ -304,14 +308,19 @@ This is a claim to prove, not to assume. Section 15.5 tests every flow **by name
 ```text
 secure-fastapi-lab/
 |-- app/
-|   |-- main.py
+|   |-- main.py              # app factory, middleware, error handlers
 |   |-- config.py            # settings loader with *_FILE support
-|   |-- db.py
-|   |-- cache.py
-|   |-- auth.py
-|   `-- routes/
-|-- tests/
+|   |-- db.py                # async engine: lazy, 2 s connect timeout
+|   |-- redis_client.py      # Redis client: lazy, 1 s timeouts, no retries
+|   |-- models.py
+|   |-- routers/
+|   |   |-- lab.py           # the section-10 endpoints
+|   |   `-- auth.py, products.py, orders.py, webhooks.py   # the marketplace (security track)
+|   |-- security/            # passwords, tokens, OIDC, rate limiting, headers
+|   `-- advanced/            # the security manual's advanced parts
+|-- tests/                   # pytest: DB-free by default, PostgreSQL when TEST_DATABASE_URL is set
 |-- migrations/              # Alembic
+|-- sql/rls.sql              # row-level security example (security track)
 |-- nginx/
 |   |-- default.conf
 |   `-- certs/.gitkeep       # server.crt + server.key only; generated, never committed
@@ -323,7 +332,9 @@ secure-fastapi-lab/
 |   |-- netns-veth.sh
 |   |-- netns-bridge.sh
 |   |-- netns-router.sh
-|   `-- netns-cleanup.sh
+|   |-- netns-cleanup.sh
+|   |-- init_test_db.py      # test databases and roles
+|   `-- compose-test.sh      # what `make test` runs inside the tests container
 |-- secrets/.gitkeep         # generated, never committed
 |-- captures/.gitkeep        # raw pcaps never committed
 |-- docs/
@@ -332,9 +343,10 @@ secure-fastapi-lab/
 |   `-- vuln-report.yml
 |-- .gitignore
 |-- .dockerignore
-|-- Dockerfile
+|-- Dockerfile               # build, test and runtime stages
 |-- compose.yml
-|-- pyproject.toml           # plus a lock file with exact pins
+|-- Makefile
+|-- pyproject.toml           # exact pins in uv.lock; hashed pins for the image in requirements.lock
 |-- alembic.ini
 `-- README.md
 ```
@@ -344,7 +356,7 @@ A clean clone must work with three commands:
 ```bash
 ./scripts/make-secrets.sh
 ./scripts/make-lab-certs.sh      # from Block 4 on
-docker compose up -d --build
+docker compose up -d --build     # the one-off migrate container creates the tables first
 ```
 
 ---
@@ -353,10 +365,17 @@ docker compose up -d --build
 
 # 8. Compose File
 
-This is the complete v1.0 skeleton. Create it in the setup block with all four networks defined from the start, so no later block has to migrate the network layout.
+This is the complete v1.0 stack, exactly as committed in `compose.yml`. All four networks are defined from the start, so no later block has to migrate the network layout.
 
 ```yaml
 name: sfl
+
+# Database connection settings, shared by the API and the one-off migration container
+x-db-env: &db-env
+  DATABASE_HOST: db
+  DATABASE_NAME: app
+  DATABASE_USER: app
+  DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
 
 services:
   nginx:
@@ -364,7 +383,7 @@ services:
     container_name: nginx
     ports:
       - "127.0.0.1:8080:80"
-      # - "127.0.0.1:8443:443"   # enable in Block 4 together with the TLS server block
+      # - "127.0.0.1:8443:443"   # enable in chapter 04 together with the TLS server block
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
       - ./nginx/certs:/etc/nginx/certs:ro
@@ -375,26 +394,34 @@ services:
     restart: unless-stopped
 
   api:
-    build: .
+    build:
+      context: .
+      target: runtime
     container_name: api
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
-      DATABASE_HOST: db
-      DATABASE_NAME: app
-      DATABASE_USER: app
-      DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
+      <<: *db-env
+      ENV: dev
       REDIS_HOST: redis
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
       JWT_SECRET_FILE: /run/secrets/jwt_secret
+      WEBHOOK_SECRET_FILE: /run/secrets/webhook_secret
+      CORS_ORIGINS: '["http://127.0.0.1:8080"]'
       FORWARDED_ALLOW_IPS: "172.30.20.0/24"
       RATE_LIMIT: "5"
       RATE_WINDOW_SECONDS: "60"
       SLOW_MAX_SECONDS: "30"
       ENABLE_DEBUG_ROUTES: "true"
-    secrets: [postgres_password, jwt_secret]
+    secrets: [postgres_password, redis_password, jwt_secret, webhook_secret]
     networks: [app_net, db_net, cache_net]
+    # Nothing in the container can be changed, and no privilege can be gained (manual, Part 8)
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     healthcheck:
@@ -404,6 +431,25 @@ services:
       retries: 12
       start_period: 10s
     restart: unless-stopped
+
+  # One-off: applies the migrations, then exits. The API starts only after it succeeded,
+  # and migrations never run inside the app's own startup (plan, section 10).
+  migrate:
+    build:
+      context: .
+      target: runtime
+    container_name: migrate
+    command: ["alembic", "upgrade", "head"]
+    environment: *db-env
+    secrets: [postgres_password]
+    networks: [db_net]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
 
   db:
     image: postgres:17
@@ -426,13 +472,32 @@ services:
   redis:
     image: redis:7-alpine
     container_name: redis
+    # The password is in a config file, not on the command line, where `ps` would show it
+    command: ["redis-server", "/run/secrets/redis_conf"]
+    secrets: [redis_conf, redis_password]
     networks: [cache_net]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 12
     restart: unless-stopped
+
+  # `make test`: the whole suite against the real PostgreSQL and Redis, from inside the
+  # internal networks, so neither is ever published. Not started by `docker compose up`.
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    container_name: tests
+    secrets: [postgres_password, redis_password]
+    networks: [db_net, cache_net]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   pgdata: {}
@@ -442,6 +507,12 @@ secrets:
     file: ./secrets/postgres_password
   jwt_secret:
     file: ./secrets/jwt_secret
+  webhook_secret:
+    file: ./secrets/webhook_secret
+  redis_password:
+    file: ./secrets/redis_password
+  redis_conf:
+    file: ./secrets/redis_conf
 
 networks:
   edge_net:
@@ -484,17 +555,20 @@ networks:
         - subnet: 172.30.40.0/24
 ```
 
-Before the Redis service exists (setup block), leave out `redis`, its `depends_on` entry and `cache_net` membership, or add Redis on day one. Either works; don't leave a `depends_on` pointing at a missing service.
-
 ## Why each non-obvious line is there
 
 - `container_name`**.** Compose would otherwise name containers `sfl-api-1` and so on, and every command in this plan that says `api`, `nginx`, `db` or `redis` would fail.
-- **Healthchecks plus** `depends_on: service_healthy`**.** Nginx must not start before FastAPI answers, and FastAPI must not start before PostgreSQL accepts connections. Startup order is then deterministic. This is **startup orchestration only**, not runtime dependency management: if PostgreSQL dies ten minutes later, Compose does not stop or restart FastAPI because of this relationship. Handling that at runtime is the application's job, which is what Drills 3–5 test.
+- **Healthchecks plus** `depends_on: service_healthy`**.** Nginx must not start before FastAPI answers, and FastAPI must not start before the migrations ran, which in turn waits for PostgreSQL to accept connections. Startup order is then deterministic. This is **startup orchestration only**, not runtime dependency management: if PostgreSQL dies ten minutes later, Compose does not stop or restart FastAPI because of this relationship. Handling that at runtime is the application's job, which is what Drills 3–5 test.
 - **The API healthcheck uses Python, not curl.** Slim Python images have no curl. It checks `127.0.0.1` inside the container, which matters in Drill 6.
 - `FORWARDED_ALLOW_IPS` **as an environment variable.** Uvicorn reads it directly, so the trusted network is visible in `compose.yml` and changeable per experiment without editing the command.
 - **No API port mapping, by design.** FastAPI is an internal service, and all application ingress must pass through Nginx. The architecture does not rely on how Docker handles published ports on internal-only networks.
 - **Port 443 commented out until Block 4.** Nginx refuses to start if a `listen 443 ssl` block points at certificate files that don't exist yet.
 - `postgres:17` **with** `/var/lib/postgresql/data`**.** That is the correct mount path for this major version.
+- **Redis requires a password, read from `secrets/redis_conf`.** `--requirepass` on the command line would show in `ps` and `docker inspect`; a config file doesn't. The healthcheck authenticates with `REDISCLI_AUTH`, read from the secret file inside the container.
+- **The API is read-only, drops all capabilities and sets `no-new-privileges`.** It writes nothing at runtime; `/tmp` is a tmpfs for libraries that expect one.
+- `migrate` **is a one-off container.** It applies the Alembic migrations and exits. The API waits for `service_completed_successfully`, so it never starts on an old schema, and migrations never run inside the app's own startup (section 10). It sits on `db_net` only and gets only the database password.
+- `tests` **has the `test` profile.** `docker compose up` ignores it. `make test` runs it on `db_net` and `cache_net`, so the suite reaches PostgreSQL and Redis without publishing either; it creates its own databases and uses Redis database 15.
+- `x-db-env` **is a YAML anchor.** The API and `migrate` share one copy of the database settings.
 
 
 
@@ -567,18 +641,18 @@ docker compose exec nginx nginx -t && docker compose exec nginx nginx -s reload
 
 # 10. Application Design
 
-Build the smallest useful backend. Every endpoint exists to make one network behavior observable.
+The workload is the marketplace API from the security track (`app/routers/`). The networking chapters use only the endpoints below, in `app/routers/lab.py`, plus login: each one exists to make one network behavior observable.
 
 
 | Endpoint                        | Purpose                                                                                     |
 | ------------------------------- | ------------------------------------------------------------------------------------------- |
 | `GET /health`                   | Liveness only. Never touches PostgreSQL or Redis                                            |
-| `POST /login`, `GET /protected` | JWT issue and check; at least one authorization test                                        |
+| `POST /auth/login`, `GET /protected` | JWT issue (JSON body) and check; authorization tests in `tests/`                     |
 | `GET /db-check`                 | Trivial `SELECT 1`; reports success or the error class, never credentials                   |
 | `GET /cache-check`              | Redis `PING`                                                                                |
 | `GET /limited`                  | Rate-limited by `request.client.host`                                                       |
 | `GET /debug/request`            | Returns only `client_host`, `scheme` and `host`; lab-only, enabled by `ENABLE_DEBUG_ROUTES` |
-| `GET /slow?seconds=N`           | Waits N seconds, capped at `SLOW_MAX_SECONDS`                                               |
+| `GET /slow?seconds=N`           | Waits N seconds, capped at `SLOW_MAX_SECONDS`; lab-only, like `/debug/request`              |
 
 
 
@@ -586,7 +660,7 @@ Build the smallest useful backend. Every endpoint exists to make one network beh
 ## Behaviors that the experiments depend on
 
 - **Lazy dependency connections.** The app must start even when PostgreSQL or Redis is unreachable, so `/health` keeps working during Drills 1, 4 and 5. Connect on first use, not at import time.
-- **Explicit client timeouts.** PostgreSQL connect timeout of 2 seconds; Redis `socket_connect_timeout` and `socket_timeout` of 1 second. Dependency failures must be fast and visible, not hangs.
+- **Explicit client timeouts.** PostgreSQL connect timeout of 2 seconds; Redis `socket_connect_timeout` and `socket_timeout` of 1 second, and no client retries. Dependency failures must be fast and visible, not hangs: with redis-py's default retries, a stopped Redis took about 4 seconds to fail.
 - **Defined failure behavior for the limiter.** If Redis errors or times out, `/limited` returns **503** (fail-closed). Document the trade-off: many production systems fail open to protect availability.
 - `/slow` **uses** `await asyncio.sleep()`**.** `time.sleep()` would block the event loop and stall every other request, which would contaminate the timeout experiments.
 - **The settings loader strips trailing newlines** from `*_FILE` contents.
@@ -603,7 +677,7 @@ key    = "rl:{client}:{window}"
 
 one pipeline, MULTI/EXEC:
     INCR   key
-    EXPIRE key RATE_WINDOW_SECONDS
+    EXPIRE key RATE_WINDOW_SECONDS NX     (TTL set by the first hit only)
 -> count
 
 count > RATE_LIMIT  -> 429
@@ -616,11 +690,13 @@ It is a learning implementation, not a production limiter.
 
 ## Migrations
 
-Run Alembic as a one-off, not at app startup:
+Alembic runs as a one-off, never at app startup. `docker compose up` starts the `migrate` container first (section 8). To apply a new migration to a running stack:
 
 ```bash
-docker compose run --rm api alembic upgrade head
+docker compose run --rm api alembic upgrade head    # or: make migrate
 ```
+
+`tests/test_migrations.py` fails when a model changes without a matching migration.
 
 ---
 
@@ -807,7 +883,7 @@ curl -s http://127.0.0.1:8080/db-check    # 200
 - `/limited` with the pipeline limiter and fail-closed 503
 - `/debug/request`
 - `/slow` with async sleep and the cap
-- `POST /login`, `/protected`, one authorization test
+- `POST /auth/login`, `/protected`, one authorization test
 - dependency timeouts
 - persistence check (section 8)
 - Alembic baseline migration
@@ -1307,12 +1383,12 @@ sudo tcpdump -ni br-cache -A -c 20 'tcp port 6379'    # terminal 1
 curl -s http://127.0.0.1:8080/limited                 # terminal 2
 ```
 
-Find `MULTI`, `INCR`, `EXPIRE` and `EXEC`, and the replies.
+Find `MULTI`, `INCR`, `EXPIRE` and `EXEC`, and the replies. The client authenticates once per connection, so to see `AUTH` as well, run `docker compose restart api` first: the next request opens a new connection.
 
 Questions:
 
 - Which side opens TCP/6379, and with which source port?
-- Redis has no password in this lab. What controls who can reach it, and who can reach it regardless of segmentation? (The Docker host is part of the trusted computing base, section 6.)
+- Redis requires a password, yet the capture shows it in clear text. What does the password protect against here, and what doesn't it? Who can reach Redis regardless of segmentation? (The Docker host is part of the trusted computing base, section 6.)
 - Why does segmentation still matter when the protocol is plaintext?
 
 Redis TLS is a v1.1 exercise. Plaintext is intentional here.
@@ -1356,8 +1432,15 @@ docker network inspect sfl_app --format '{{range .Containers}}{{.Name}} {{end}}'
 
 A single client cannot show the difference between correct and broken trust, because with one client both look the same. Use the two clients from section 15.6.
 
+Redis requires a password (section 8), and it holds more than limiter keys: refresh tokens and the token deny-list live there too. Two helpers read the password inside the container, so it never appears on the host's command line, and reset only the limiter keys:
+
 ```bash
-docker exec redis redis-cli FLUSHDB      # lab-only reset; cache_net holds only limiter keys
+rcli() { docker exec redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" exec redis-cli "$@"' rcli "$@"; }
+rl_reset() { rcli --scan --pattern 'rl:*' | while read -r key; do rcli DEL "$key" >/dev/null; done; }
+```
+
+```bash
+rl_reset
 
 # client 1: host via the published port
 for i in 1 2 3 4 5 6; do
@@ -1368,7 +1451,7 @@ done; echo
 docker run --rm --network sfl_edge curlimages/curl:8.22.0 \
   -s -o /dev/null -w '%{http_code}\n' http://nginx/limited
 
-docker exec redis redis-cli --scan --pattern 'rl:*'
+rcli --scan --pattern 'rl:*'
 ```
 
 Run the three commands back to back. The fixed window is 60 seconds. If a result looks wrong, check whether the window rolled over between commands (`TTL` on the key) and repeat.
@@ -1379,7 +1462,7 @@ Run the three commands back to back. The fixed window is 60 seconds. If a result
 
 ### Experiment A — correct trust (main branch)
 
-Expected: client 1 gets `200 200 200 200 200 429`; client 2 gets `200`; Redis has two keys with two different client addresses.
+Expected: client 1 gets `200 200 200 200 200 429`; client 2 gets `200`; Redis has two `rl:<client>:<window>` keys with two different client addresses.
 
 ### Experiment B — Uvicorn does not trust Nginx
 
@@ -1408,12 +1491,12 @@ FORWARDED_ALLOW_IPS: "*"
 Attack:
 
 ```bash
-docker exec redis redis-cli FLUSHDB
+rl_reset
 for i in $(seq 1 10); do
   curl -s -o /dev/null -w '%{http_code} ' \
     -H "X-Forwarded-For: 198.51.100.$i" http://127.0.0.1:8080/limited
 done; echo
-docker exec redis redis-cli --scan --pattern 'rl:*'
+rcli --scan --pattern 'rl:*'
 ```
 
 Expected: ten `200`s and ten keys with forged addresses. The limiter is bypassed.
@@ -1781,7 +1864,7 @@ Practical notes:
 - The Gitleaks GitHub Action requires a license key for repositories owned by an organization. A personal repository doesn't need one. Alternatively, run the Gitleaks CLI directly in a job.
 - Give Semgrep an explicit ruleset (for example `p/python`) so CI doesn't depend on an account login.
 - Trivy scans the image CI builds from the `Dockerfile`.
-- Tests are DB-free and set settings via environment variables, so CI needs no secrets files.
+- The test suite runs DB-free (SQLite and fakeredis) and sets settings via environment variables, so that job needs no secrets files. A second job runs the same suite on PostgreSQL 17 and Redis service containers, and a third brings up the stack from a clean clone with `make-secrets.sh` and runs it inside Compose.
 - Branches matching `vuln/*` run a separate report-only workflow (`vuln-report.yml`) and never deploy anywhere.
 
 
@@ -1822,12 +1905,18 @@ cd "$(dirname "$0")/.."
 mkdir -p secrets
 chmod 700 secrets
 
-for name in postgres_password jwt_secret; do
+for name in postgres_password jwt_secret webhook_secret redis_password; do
   if [ ! -s "secrets/$name" ]; then
     printf '%s' "$(openssl rand -hex 32)" > "secrets/$name"
   fi
   chmod 644 "secrets/$name"
 done
+
+# Redis reads its password from a config file, so it never appears in `ps` or `docker inspect`
+if [ ! -s secrets/redis_conf ]; then
+  printf 'requirepass %s\n' "$(cat secrets/redis_password)" > secrets/redis_conf
+fi
+chmod 644 secrets/redis_conf
 
 echo "secrets ready: directory 700, files 644"
 ```
@@ -1839,6 +1928,8 @@ Why these permissions:
 - The **directory** is 700, so other host users cannot reach the files. Inside the container the host directory's mode doesn't apply.
 
 Why the script never overwrites: `POSTGRES_PASSWORD_FILE` is only used when the data volume is first initialized. A regenerated password would no longer match the database.
+
+`redis_conf` holds the same password as `redis_password`, as a `requirepass` line: Redis reads its config file, and the API and healthcheck read the bare password.
 
 `.gitignore` from the first commit:
 
@@ -2222,15 +2313,15 @@ What changed, and the failure each change prevents:
 
 ## Revision 3.3
 
-The workload became the marketplace API from the security manual, so both tracks share one codebase. Sections 7–10 describe the original design; where the repository now differs:
+The workload became the marketplace API from the security manual, so the networking and security tracks share one codebase.
 
-1. **Layout** (section 7). `app/` holds the marketplace (`routers/`, `security/`, `advanced/`, `models.py`); the section-10 endpoints are in `app/routers/lab.py`. `app/auth.py` and `app/cache.py` became `app/security/` and `app/redis_client.py`.
-2. **Login is `POST /auth/login`** with a JSON body (section 10). `GET /protected` checks its token.
-3. **`/debug/request` and `/slow` are registered only when `ENABLE_DEBUG_ROUTES=true`.** Compose sets it, so the drills are unchanged; a stray deployment doesn't expose an endpoint that holds connections open.
-4. **Redis requires a password** (section 8). It comes from `secrets/redis_conf`, so it never appears in `ps`. The RESP capture in 16.5 now shows `AUTH` in clear text before the first command: one more reason for Redis over TLS in v1.1.
-5. **More secrets** (section 22): `webhook_secret` and `redis_password`, generated by the same never-overwrite script.
-6. **The API container is read-only**, drops all capabilities and sets `no-new-privileges` (section 8).
-7. **Redis client retries are off** (section 10). With retries, a dead Redis took about 4 seconds to fail instead of failing at once.
-8. **Migrations exist** (section 10): one Alembic revision for the current models, and a test that fails when a model changes without a migration.
-9. **`make test` runs the suite inside Compose**, from a `tests` container on `db_net` and `cache_net`, so PostgreSQL and Redis stay unpublished. CI still runs the DB-free suite (section 21), plus a PostgreSQL job and a job that brings up the whole stack.
-
+1. **Repository layout updated** (section 7): the marketplace lives in `app/routers/`, `app/security/` and `app/advanced/`; the section-10 endpoints are in `app/routers/lab.py`; `app/auth.py` and `app/cache.py` became `app/security/` and `app/redis_client.py`.
+2. **Compose file replaced by the committed one** (section 8), with five additions explained there: Redis password from a config file, read-only API, one-off `migrate` container, `tests` profile, shared `x-db-env` anchor.
+3. **Login is `POST /auth/login`** with a JSON body (sections 10, 14).
+4. **`/debug/request` and `/slow` are registered only with `ENABLE_DEBUG_ROUTES=true`** (section 10). Compose sets it, so the drills are unchanged; a stray deployment doesn't expose an endpoint that holds connections open.
+5. **No Redis client retries** (section 10): they turned a dead Redis into a 4-second wait.
+6. **Migrations run in the `migrate` container at `docker compose up`** (sections 8, 10), so the three-command clean clone (section 7) still works.
+7. **RESP capture shows `AUTH`** (16.5), and its question changes from "no password" to "a password in clear text".
+8. **`redis-cli` commands authenticate, and resets delete only `rl:*` keys** (17.2, 17.3). `FLUSHDB` would also delete refresh tokens and the token deny-list.
+9. **More secrets** (section 22): `webhook_secret`, `redis_password` and `redis_conf`.
+10. **CI runs three test jobs** (section 21): DB-free, PostgreSQL and Redis service containers, and the full stack from a clean clone.

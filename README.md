@@ -95,6 +95,7 @@ flowchart LR
 | Client identity is trusted only from the proxy network | Forwarded headers can't be forged from outside |
 | TLS terminates at Nginx with a local lab CA | The CA private key is never mounted into any container |
 | The Docker host is part of the trusted computing base | `internal: true` isolates containers from the Internet, not from the host |
+| Migrations run in a one-off `migrate` container before the API starts | Schema changes never run inside the app's startup, and the API never starts on an old schema |
 
 ## The learning path
 
@@ -103,7 +104,7 @@ Each chapter has a write-up in `docs/` that you can follow step by step.
 | # | Chapter | You'll learn | Write-up | Status |
 |---|---|---|---|---|
 | 00 | **Host baseline** | Read your own machine's network before Docker changes it | `docs/host-network-baseline.md` | 🔨 in progress |
-| 01 | **The workload** | A small FastAPI + PostgreSQL + Redis + Nginx stack with healthchecks, secrets and timeouts | `docs/architecture.md` | 🔨 in progress |
+| 01 | **The workload** | The marketplace API behind Nginx, with PostgreSQL, Redis, healthchecks, secrets, timeouts and migrations | `docs/architecture.md` | 🔨 in progress |
 | 02 | **Docker networking** | Bridges, veths, namespaces, Docker DNS, a tested segmentation matrix, port publishing and NAT | `docs/docker-networking.md` | 📅 planned |
 | 03 | **Linux primitives** | Build a veth pair, a bridge and a router by hand; capture ARP, ICMP, TCP, HTTP and Redis traffic | `docs/linux-network-primitives.md` | 📅 planned |
 | 04 | **Proxies, identity and TLS** | Trusted forwarding headers, rate-limit spoofing, TLS termination, TLS 1.3 vs 1.2, timeouts (`499`, `502`, `504`) | `docs/proxy-client-ip.md` | 📅 planned |
@@ -124,6 +125,8 @@ The networking chapters ask how the API's requests travel. The security track as
 | Rate limiting | Sliding and fixed windows in Redis, login throttling, fail-open or fail-closed per endpoint | `test_rate_limit.py`, `test_lab.py` |
 | Money paths | Idempotent checkout and exactly-once webhooks: the deduplication record commits in the same PostgreSQL transaction as the change | `test_payment_retries.py` |
 | Hygiene | No secrets in 422 responses or logs, `*_FILE` secrets, migrations that match the models | `test_leaks_and_revocation.py`, `test_config.py`, `test_migrations.py` |
+
+The stack's isolation has one consequence for the authentication row: with `AUTH_MODE=oidc` the API must fetch the identity provider's public keys, and its internal networks have no route to one. Try the identity-provider path with `make run`, outside the stack.
 
 There are 111 tests. `make test` runs all of them against the stack's PostgreSQL 17 and Redis, from a container inside the internal networks. `make test-fast` needs only Python: it runs 105 on SQLite and fakeredis and skips the six that need PostgreSQL.
 
@@ -152,8 +155,7 @@ git clone https://github.com/mazarzycki/secure-fastapi-lab.git && cd secure-fast
 
 ./scripts/make-secrets.sh          # generates local secrets (never committed)
 ./scripts/make-lab-certs.sh        # local CA + server cert (needed from chapter 04)
-docker compose up -d --build
-docker compose run --rm api alembic upgrade head   # creates the tables; rerun after new migrations
+docker compose up -d --build       # a one-off "migrate" container creates the tables first
 
 curl -s http://127.0.0.1:8080/health
 ```
@@ -161,7 +163,7 @@ curl -s http://127.0.0.1:8080/health
 The same through `make`:
 
 ```bash
-make setup        # uv sync, secrets, stack, migrations
+make setup        # uv sync, secrets, the stack (its migrate container runs the migrations)
 make test         # all 111 tests inside Compose, against PostgreSQL 17 and Redis
 make test-fast    # 105 tests with nothing but Python; the 6 PostgreSQL-only tests skip
 make lint         # ruff security rules, Bandit, pip-audit

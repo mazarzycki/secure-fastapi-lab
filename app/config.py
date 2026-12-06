@@ -38,10 +38,10 @@ class FileSecretsSource(PydanticBaseSettingsSource):
         return values
 
 
-class Settings(BaseSettings):
+class DatabaseSettings(BaseSettings):
+    """Only what a database connection needs. The migration container uses this alone,
+    so it is never given the JWT or webhook secrets."""
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
-
-    env: str = "dev"                     # dev | test | prod
 
     # Either one URL (local runs, tests) or the parts (Compose, with a password file)
     database_url: str | None = None
@@ -50,6 +50,27 @@ class Settings(BaseSettings):
     database_name: str = "app"
     database_user: str = "app"
     database_password: SecretStr | None = None
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
+                                   dotenv_settings, file_secret_settings):
+        return (init_settings, FileSecretsSource(settings_cls), env_settings,
+                dotenv_settings, file_secret_settings)
+
+    def sqlalchemy_url(self) -> str | URL:
+        if self.database_url:
+            return self.database_url
+        if self.database_host:
+            # URL.create quotes the password and hides it in repr() and logs
+            return URL.create(
+                "postgresql+asyncpg", username=self.database_user,
+                password=self.database_password.get_secret_value() if self.database_password else None,
+                host=self.database_host, port=self.database_port, database=self.database_name)
+        return "sqlite+aiosqlite:///./dev.db"
+
+
+class Settings(DatabaseSettings):
+    env: str = "dev"                     # dev | test | prod
 
     redis_url: str | None = None
     redis_host: str | None = None
@@ -80,12 +101,6 @@ class Settings(BaseSettings):
     slow_max_seconds: float = 30
     enable_debug_routes: bool = False
 
-    @classmethod
-    def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
-                                   dotenv_settings, file_secret_settings):
-        return (init_settings, FileSecretsSource(settings_cls), env_settings,
-                dotenv_settings, file_secret_settings)
-
     @field_validator("jwt_secret")
     @classmethod
     def secret_is_long_enough(cls, v: SecretStr) -> SecretStr:
@@ -96,17 +111,6 @@ class Settings(BaseSettings):
     @property
     def is_prod(self) -> bool:
         return self.env == "prod"
-
-    def sqlalchemy_url(self) -> str | URL:
-        if self.database_url:
-            return self.database_url
-        if self.database_host:
-            # URL.create quotes the password and hides it in repr() and logs
-            return URL.create(
-                "postgresql+asyncpg", username=self.database_user,
-                password=self.database_password.get_secret_value() if self.database_password else None,
-                host=self.database_host, port=self.database_port, database=self.database_name)
-        return "sqlite+aiosqlite:///./dev.db"
 
     def redis_connection_kwargs(self) -> dict[str, Any]:
         if self.redis_url:

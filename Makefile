@@ -1,17 +1,17 @@
-# Everyday commands. The README's three-command quick start does the same as `make up`.
+# Everyday commands. `make up` is the README's three-command quick start without the
+# certificates step; the stack's one-off `migrate` container applies the migrations.
 .PHONY: setup up migrate test test-fast lint run down
 
-setup:  ## install locked dependencies, generate secrets, start the stack, run migrations
+setup:  ## install locked dependencies, generate secrets, start the stack (migrations included)
 	uv sync --frozen
 	./scripts/make-secrets.sh
 	docker compose up -d --build --wait
-	docker compose run --rm api alembic upgrade head
 
 up:  ## start the stack (Nginx on http://127.0.0.1:8080)
 	./scripts/make-secrets.sh
 	docker compose up -d --build --wait
 
-migrate:  ## apply database migrations (a one-off, never at app startup)
+migrate:  ## apply new migrations to a running stack (`up` already does it at start)
 	docker compose run --rm api alembic upgrade head
 
 test:  ## the full suite against the stack's PostgreSQL and Redis, from inside the internal networks

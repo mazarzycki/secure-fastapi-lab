@@ -74,9 +74,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      # The README's quick start, as written (certificates come in chapter 04)
       - run: ./scripts/make-secrets.sh
       - run: docker compose up -d --build --wait
-      - run: docker compose run --rm api alembic upgrade head
+      - name: The one-off migration container finished successfully
+        run: test "$(docker inspect -f '{{.State.ExitCode}}' migrate)" = 0
       - name: Requests through Nginx
         run: |
           set -eu

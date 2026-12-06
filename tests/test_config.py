@@ -2,7 +2,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.config import Settings
+from app.config import DatabaseSettings, Settings
 
 SECRET = "a" * 40
 
@@ -34,10 +34,10 @@ def test_value_and_file_together_is_an_error(clean_env, tmp_path):
 def test_database_url_built_from_parts_hides_the_password(clean_env, tmp_path):
     password = tmp_path / "postgres_password"
     password.write_text("p@ss/word:with#chars")
-    clean_env.setenv("JWT_SECRET", SECRET)
+    clean_env.delenv("WEBHOOK_SECRET")       # the migration container gets no app secrets
     clean_env.setenv("DATABASE_HOST", "db")
     clean_env.setenv("DATABASE_PASSWORD_FILE", str(password))
-    url = Settings(_env_file=None).sqlalchemy_url()
+    url = DatabaseSettings(_env_file=None).sqlalchemy_url()
     assert url.host == "db" and url.database == "app" and url.username == "app"
     assert url.password == "p@ss/word:with#chars"            # quoted correctly, not mangled
     assert "p@ss" not in repr(url) and "p@ss" not in str(url)  # hidden when logged
