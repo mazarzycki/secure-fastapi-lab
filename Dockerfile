@@ -18,19 +18,23 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project
 COPY . .
 RUN useradd --uid 10001 tester && chown -R tester /lab
-USER tester
+USER 10001
 CMD ["sh", "scripts/compose-test.sh"]
 
 
 FROM python:3.13-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/deps PATH=/deps/bin:$PATH
-RUN useradd --create-home --uid 10001 app
+# The API never installs packages at runtime, so the image ships no installer: pip,
+# setuptools and the ensurepip wheels are attack surface and scanner findings, nothing more.
+RUN python -m pip uninstall --yes pip setuptools wheel \
+    && rm -rf /usr/local/lib/python3.13/ensurepip \
+    && useradd --create-home --uid 10001 app
 WORKDIR /app
 COPY --from=build /deps /deps
 COPY --chown=app:app app ./app
 COPY --chown=app:app alembic.ini ./
 COPY --chown=app:app migrations ./migrations
-USER app
+USER 10001
 EXPOSE 8000
 # Uvicorn reads FORWARDED_ALLOW_IPS from the environment: only that proxy's
 # X-Forwarded-For becomes request.client.host. The default trusts nobody but 127.0.0.1.
