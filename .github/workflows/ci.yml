@@ -108,6 +108,12 @@ jobs:
           echo "debug/request: $seen"
           if echo "$seen" | grep -q 203.0.113.7; then exit 1; fi
           test "$(curl -s -o /dev/null -w '%{http_code}' $base/protected)" = 401
+          # The API's least-privilege role can still write: register, log in, call /protected
+          creds='{"email": "ci@example.com", "password": "a-long-ci-password-1"}'
+          curl -fsS -H 'Content-Type: application/json' -d "$creds" $base/auth/register
+          token=$(curl -fsS -H 'Content-Type: application/json' -d "$creds" $base/auth/login \
+                  | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+          curl -fsS -H "Authorization: Bearer $token" $base/protected
       - name: Only Nginx is published, and only on 127.0.0.1
         run: |
           set -eu
